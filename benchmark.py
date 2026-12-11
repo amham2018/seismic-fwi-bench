@@ -47,46 +47,50 @@ def run(seed, iterations, output):
         start = perf_counter()
         learned = np.clip((feature(records)-clean)@vectors.T@dual,-bound,bound)
         learned_seconds = perf_counter()-start
-        initial = np.zeros(len(basis))
-        start = perf_counter()
-        for survey in (low,high):
-            data = records[survey]
-            norm = np.sum(data**2)
-            scale = survey.dt**2 * background**2
+        def invert(stages):
+            initial = np.zeros(len(basis))
+            start = perf_counter()
+            for survey in stages:
+                data = records[survey]
+                norm = np.sum(data**2)
+                scale = survey.dt**2 * background**2
 
-            def evaluate(weights):
-                speed = model(weights)
-                cost = 0.
-                gradient = np.zeros(survey.shape)
-                for shot, observed in zip(survey.shots,data):
-                    predicted, acceleration = survey.forward(speed,source=shot,save=True)
-                    residual = predicted-observed
-                    cost += np.sum(residual**2)
-                    gradient += survey.transpose(speed,residual,acceleration,scale)
-                return .5*cost/norm, np.einsum('ijk,jk->i',basis,gradient)/norm
+                def evaluate(weights):
+                    speed = model(weights)
+                    cost = 0.
+                    gradient = np.zeros(survey.shape)
+                    for shot, observed in zip(survey.shots,data):
+                        predicted, acceleration = survey.forward(speed,source=shot,save=True)
+                        residual = predicted-observed
+                        cost += np.sum(residual**2)
+                        gradient += survey.transpose(speed,residual,acceleration,scale)
+                    return .5*cost/norm, np.einsum('ijk,jk->i',basis,gradient)/norm
 
-            initial = minimize(evaluate,initial,jac=True,method="L-BFGS-B",
-                               bounds=[(-bound,bound)]*len(basis),
-                               options={"maxiter":iterations,"gtol":1e-9}).x
-        fwi_seconds = perf_counter()-start
+                initial = minimize(evaluate,initial,jac=True,method="L-BFGS-B",
+                                   bounds=[(-bound,bound)]*len(basis),
+                                   options={"maxiter":iterations,"gtol":1e-9}).x
+            return initial, perf_counter()-start
+
+        multiscale, fwi_seconds = invert((low,high))
+        high_only, high_seconds = invert((high,))
         truth = model(target)
         rows = {}
         for name,weights,seconds in [("initial",np.zeros(len(basis)),0.),("learned",learned,learned_seconds),
-                                     ("fwi",initial,fwi_seconds)]:
+                                     ("fwi",multiscale,fwi_seconds),("fwi_high_only",high_only,high_seconds)]:
             predicted = model(weights)
             residual = forward(high,weights)-records[high]
             rows[name] = {"velocity_rmse_mps":float(np.sqrt(np.mean((predicted-truth)**2))),
                           "relative_high_band_residual":float(np.linalg.norm(residual)/np.linalg.norm(records[high])),
                           "runtime_s":seconds}
         scores.append(rows)
-        examples.append((truth,model(learned),model(initial)))
+        examples.append((truth,model(learned),model(multiscale),model(high_only)))
 
     output.mkdir(parents=True,exist_ok=True)
     summary = {"seed":seed,"training_records":len(train),"train_seconds":train_seconds,"held_out":scores}
     (output/"metrics.json").write_text(json.dumps(summary,indent=2)+"\n")
-    fig, axes = plt.subplots(len(examples),3,figsize=(11,5.5),layout="constrained")
+    fig, axes = plt.subplots(len(examples),4,figsize=(13,5.5),layout="constrained")
     for row, group in zip(axes,examples):
-        for ax, field, title in zip(row,group,["Held-out model","Learned ridge baseline","Multiscale FWI"]):
+        for ax, field, title in zip(row,group,["Held-out model","Learned ridge baseline","Multiscale FWI","High-band-only FWI"]):
             image=ax.imshow(field,vmin=1850,vmax=2320,cmap="viridis")
             ax.set(title=title,xlabel="Lateral sample",ylabel="Depth sample")
     fig.colorbar(image,ax=axes,label="Acoustic velocity (m/s)")
